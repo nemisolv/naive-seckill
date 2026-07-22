@@ -1,4 +1,14 @@
 services:
+  redis:
+    image: redis:7-alpine
+    container_name: seckill-redis
+    ports:
+      - "127.0.0.1:6376:6379"
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    ports: [ "127.0.0.1:5672:5672", "127.0.0.1:15672:15672" ]
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
   mysql:
     image: mysql:8.0
     container_name: seckill-mysql
@@ -17,3 +27,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+
+volumes:
+  rabbitmq_data:
