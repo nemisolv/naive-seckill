@@ -10,18 +10,23 @@ export const options = {
     scenarios: {
         flash_sale_burst: {
             executor: 'constant-vus',
-            vus: 1000,        // máy yếu thì giảm xuống 300-500
+            vus: 1000,        // weak hardware: lower to 300-500
             duration: '15s',
         },
     },
 };
 
-const BASE_URL = __ENV.BASE_URL || 'http://localhost:8065';
+const MODE =  'mq';
 
+const BASE_URL = __ENV.BASE_URL || 'http://localhost:8065';
 export default function () {
     const userId = __VU * 1000000 + __ITER;
 
-    const res = http.post(`${BASE_URL}/api/seckill/1?userId=${userId}`);
+    const res = http.post(
+        `${BASE_URL}/api/seckill/1?userId=${userId}&mode=${MODE}`,
+        null,
+        { tags: { name: 'seckill' } },
+    );
 
     if (res.status === 200) {
         try {

@@ -8,14 +8,18 @@ server:
 spring:
   application:
     name: naive-seckill
+  data:
+    redis:
+      host: localhost
+      port: 6376
+      timeout: 200ms
   datasource:
     url: jdbc:mysql://localhost:3309/seckill?useSSL=false&serverTimezone=UTC&rewriteBatchedStatements=true&allowPublicKeyRetrieval=true
     username: seckill
     password: seckill123
     driver-class-name: com.mysql.cj.jdbc.Driver
-    # Pool nhỏ có chủ đích: dưới 1000 VUs
     hikari:
-      maximum-pool-size: 20
+      maximum-pool-size: 50
       connection-timeout: 2000
     jpa:
       hibernate:
@@ -26,6 +30,14 @@ spring:
         hibernate:
           jdbc:
             batch_size: 50
+  rabbitmq:
+    cache:
+      channel:
+        size: 500
+    listener:
+      simple:
+        default-requeue-rejected: false
+        prefetch: 50
 logging:
   level:
     root: info
