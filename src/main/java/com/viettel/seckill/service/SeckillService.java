@@ -33,20 +33,12 @@ public class SeckillService {
 
     @Transactional
     public boolean buy(Long productId, Long userId) {
-        // B1: read stock — pool-size threads, same stale value
-        Product product = productRepository.findById(productId)
-                .orElseThrow(() -> new IllegalArgumentException("Product not found: " + productId));
-
-        // B2: check in Java heap -> race window between B1 and B3
-        if(product.getStock() <=0) {
-            return false;
+        // Route through atomic stock-decrement strategy instead of in-memory check
+        int updated = productRepository.deductStock(productId);
+        if (updated == 0) {
+            return false;   // sold out - atomic decrement failed
         }
-
-        // B3: decrement in Java, absolute UPDATE to DB -> lost update
-        product.setStock(product.getStock() - 1);
-        productRepository.save(product);
-
-        // B4: create order
+        // Create order only after successful atomic decrement
         createOrder(productId, userId);
         return true;
     }
@@ -109,14 +101,28 @@ public class SeckillService {
     private String stockKey(Long id) { return "seckill:{" + id + "}:stock"; }
     private String usersKey(Long id) { return "seckill:{" + id + "}:users"; }
 
+    private String saleStateKey(Long id) { return "seckill:{" + id + "}:state"; }
+
     public void warmUp(Long productId) {
+        // Prevent warmup during active sales or when MQ/order processing is in flight
+        String state = redis.opsForValue().get(saleStateKey(productId));
+        if ("ACTIVE".equals(state)) {
+            throw new IllegalStateException("Cannot warm-up during active sale. Stop the sale first or wait for it to complete.");
+        }
+
         Product p = productRepository.findById(productId).orElseThrow();
         redis.delete(usersKey(productId));
         redis.opsForValue().set(stockKey(productId), String.valueOf(p.getStock()));
+        redis.opsForValue().set(saleStateKey(productId), "READY");
     }
 
-    /** Redis gate — intentionally not @Transactional: no holding a DB connection while waiting on Redis */
-    public long tryRedisDeduct(Long productId, Long userId) {
+    /**
+     * Internal Redis gate — not a standalone purchase entry point.
+     * Must be followed by order creation/persistence. Intentionally not @Transactional:
+     * no holding a DB connection while waiting on Redis.
+     * Package-private to prevent direct external calls without order creation.
+     */
+    long tryRedisDeduct(Long productId, Long userId) {
         Long r = redis.execute(seckillScript,
                 List.of(stockKey(productId), usersKey(productId)),
                 String.valueOf(userId));
@@ -131,20 +137,32 @@ public class SeckillService {
 
     /**
      * tier 3: Redis gate for win/lose, no DB access on the request path.
-     * win -> publish to RabbitMQ, respond immediately; async DB write via consumer.
+     * win -> publish to RabbitMQ with broker confirmation, respond immediately; async DB write via consumer.
      * throughput ceiling: Redis + Tomcat + MQ publish, no more MySQL row-lock.
      */
     public boolean buyWithMq(Long productId, Long userId) {
+        // Mark sale as ACTIVE on first purchase attempt
+        redis.opsForValue().setIfAbsent(saleStateKey(productId), "ACTIVE");
+
         long gate = tryRedisDeduct(productId, userId);
         if (gate == -2) throw new IllegalStateException("Chua warm-up: POST /api/warmup/" + productId);
         if (gate != 1) return false;   // 0 = sold out, -1 = already purchased
 
         try {
-            rabbitTemplate.convertAndSend(MqConfig.ORDER_QUEUE, new OrderMessage(productId, userId));
-        } catch (RuntimeException ex) {
+            // Use invoke with CorrelationData for synchronous publisher confirmation
+            rabbitTemplate.invoke(operations -> {
+                operations.convertAndSend(MqConfig.ORDER_QUEUE, new OrderMessage(productId, userId));
+                // Wait for broker ack (blocking until confirmed or nacked)
+                boolean confirmed = operations.waitForConfirms(5000); // 5s timeout
+                if (!confirmed) {
+                    throw new RuntimeException("Broker nack or confirmation timeout");
+                }
+                return true;
+            });
+        } catch (Exception ex) {
             rollbackRedis(productId, userId);
-            log.error("MQ publish failed, rolled back Redis. productId={} userId={}", productId, userId, ex);
-            throw ex;
+            log.error("MQ publish failed or not confirmed, rolled back Redis. productId={} userId={}", productId, userId, ex);
+            throw new RuntimeException("MQ publish failed", ex);
         }
         return true;
     }
@@ -154,9 +172,10 @@ public class SeckillService {
     public void confirmOrder(Long productId, Long userId) {
         int updated = productRepository.deductStock(productId);
         if (updated == 0) {
-            // Redis/DB mismatch — Redis win but DB out of stock: check warm-up/rollback flow
-            log.error("MISMATCH: Redis cho qua nhung DB het hang. productId={} userId={}", productId, userId);
-            return;
+            // Redis/DB mismatch — Redis win but DB out of stock: compensate by rolling back Redis
+            log.error("MISMATCH: Redis cho qua nhung DB het hang. Compensating rollback. productId={} userId={}", productId, userId);
+            rollbackRedis(productId, userId);
+            throw new IllegalStateException("DB stock exhausted despite Redis acceptance - compensating transaction failed");
         }
         createOrder(productId, userId);
     }
@@ -227,6 +246,11 @@ public class SeckillService {
         product.setStock(product.getInitialStock());
         productRepository.save(product);
         orderRepository.deleteAllByProductId(productId);
+
+        // Clear Redis state atomically with DB reset
+        redis.delete(stockKey(productId));
+        redis.delete(usersKey(productId));
+        redis.delete(saleStateKey(productId));
     }
 
     

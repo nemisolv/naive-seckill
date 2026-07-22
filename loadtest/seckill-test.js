@@ -19,6 +19,20 @@ export const options = {
 const MODE =  'mq';
 
 const BASE_URL = __ENV.BASE_URL || 'http://localhost:8065';
+
+export function setup() {
+    const warmupRes = http.post(`${BASE_URL}/api/warmup/1`);
+    if (warmupRes.status !== 200) {
+        throw new Error(`Warmup failed: HTTP ${warmupRes.status} - ${warmupRes.body}`);
+    }
+    try {
+        const body = JSON.parse(warmupRes.body);
+        console.log('Warmup successful:', body.message || body);
+    } catch (e) {
+        throw new Error(`Warmup response invalid: ${warmupRes.body}`);
+    }
+}
+
 export default function () {
     const userId = __VU * 1000000 + __ITER;
 

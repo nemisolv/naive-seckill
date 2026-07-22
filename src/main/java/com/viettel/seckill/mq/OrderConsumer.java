@@ -14,9 +14,16 @@ public class OrderConsumer {
 
     private final SeckillService seckillService;
 
-    // no catch here: exceptions propagate -> requeue=false -> DLX/DLQ for inspection
+    // Exceptions propagate -> retry with backoff -> terminal failure goes to DLX/DLQ
     @RabbitListener(queues = MqConfig.ORDER_QUEUE, concurrency = "10-30")
     public void onOrder(OrderMessage message) {
-        seckillService.confirmOrder(message.productId(), message.userId());
+        try {
+            seckillService.confirmOrder(message.productId(), message.userId());
+        } catch (Exception e) {
+            // Log and rethrow - retry mechanism will handle it, then DLQ after max attempts
+            log.error("Order confirmation failed for productId={} userId={}, will retry or DLQ",
+                     message.productId(), message.userId(), e);
+            throw e;
+        }
     }
 }
